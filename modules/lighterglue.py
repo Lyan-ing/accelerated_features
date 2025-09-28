@@ -1,5 +1,5 @@
 
-from kornia.feature.lightglue import LightGlue
+from modules.lightglue import LightGlue
 from torch import nn
 import torch
 import os
@@ -30,7 +30,7 @@ class LighterGlue(nn.Module):
         super().__init__()
         LightGlue.default_conf = self.default_conf_xfeat
         self.net = LightGlue(None)
-        self.dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        self.dev = torch.device('cpu' if torch.cuda.is_available() else 'cpu')
 
         if os.path.exists(weights):
             state_dict = torch.load(weights, map_location=self.dev)
@@ -49,9 +49,10 @@ class LighterGlue(nn.Module):
         self.net.to(self.dev)
 
     @torch.inference_mode()
-    def forward(self, data, min_conf = 0.1):
-        self.net.conf.filter_threshold = min_conf
-        result = self.net( {   'image0': {'keypoints': data['keypoints0'], 'descriptors': data['descriptors0'], 'image_size': data['image_size0']},
-                               'image1': {'keypoints': data['keypoints1'], 'descriptors': data['descriptors1'], 'image_size': data['image_size1']}  
-                           } )
+    def forward(self, normalized_keypoints, descriptors):
+        # self.net.conf.filter_threshold = min_conf
+        result = self.net(normalized_keypoints, descriptors)
+        # result = self.net( {   'image0': {'keypoints': data['keypoints0'], 'descriptors': data['descriptors0'], 'image_size': data['image_size0']},
+        #                        'image1': {'keypoints': data['keypoints1'], 'descriptors': data['descriptors1'], 'image_size': data['image_size1']}  
+        #                    } )
         return result

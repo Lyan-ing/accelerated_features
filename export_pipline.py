@@ -1,4 +1,6 @@
 import os, sys
+# 禁用cuda
+
 from typing import List
 from pathlib import Path
 
@@ -10,7 +12,13 @@ import numpy as np
 
 from modules.xfeat import XFeat
 from modules.lighterglue import LighterGlue
+from pipeline import Pipeline
 # from utils import load_image
+from utils import visualize_matches
+import typer
+import warnings
+
+warnings.filterwarnings("ignore")
 
 
 ONNX_OPSET_VERSION = 17
@@ -22,6 +30,122 @@ def sim(model_path):
     model_simp, check = onnxsim.simplify(onnx_model)
     onnx.save(model_simp, model_path)
 
+
+def parse_input(x):
+    if len(x.shape) == 3:
+        x = x[None, ...]
+
+    if isinstance(x, np.ndarray):
+        x = torch.tensor(x).permute(0,3,1,2)/255
+
+    return x
+
+def build_pipeline(
+    xfeat_path=None,
+    lighterglue_path=None,
+    output_path="xfeat_pipeline_512_v3.onnx",
+    input_shape=(2, 3, 512, 512),
+    ligherglue_n_layers=6,
+    dynamic=True,
+    dense=False,
+    top_k=512,
+    load_img = True,
+    export = True,
+    fp16 = True
+):  
+    """=======================build model pipeline===================================="""
+
+    # extractor
+    xfeat = XFeat(top_k=top_k, detection_threshold=0.05).eval()
+    if dense:
+        xfeat.forward = xfeat.detectAndComputeDense
+
+    else:
+        xfeat.forward = xfeat.detectAndCompute
+
+    # matcher
+    matcher = LighterGlue().eval()
+
+    pipeline = Pipeline(xfeat, matcher)
+
+    import cv2
+    import matplotlib.pyplot as plt
+
+    if load_img:
+
+        img0 = cv2.imread('img1left.png', cv2.IMREAD_COLOR)
+        # img0 = cv2.cvtColor(img0, cv2.COLOR_BGR2RGB)
+        img1 = cv2.imread('img1right.png', cv2.IMREAD_COLOR)
+        # img1 = cv2.cvtColor(img1, cv2.COLOR_BGR2RGB)
+        img0 = cv2.resize(img0, (512, 512))
+        img1 = cv2.resize(img1, (512, 512))
+
+        input = torch.cat([parse_input(img0), parse_input(img1)], dim=0)
+
+
+        keypoints, matches, mscores = pipeline(input)
+        print(matches.shape)
+    # else:
+    #     keypoints, matches, mscores = pipeline(torch.randn(2, 3, 512, 512))
+
+
+    if export:
+        from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference
+
+
+        # dynamic_axes = {"keypoints": {}}
+        dynamic_axes = {}
+        # if batch_size == 0:
+        #     dynamic_axes["images"][0] = "batch_size"
+        #     dynamic_axes["keypoints"][0] = "batch_size"
+        # if height == 0:
+        #     dynamic_axes["images"][2] = "height"
+        # if width == 0:
+        #     dynamic_axes["images"][3] = "width"
+        dynamic_axes |= {"matches": {0: "num_matches"}, "mscores": {0: "num_matches"}}
+        # dynamic_axes |= {"num_keypoints": {}}
+        torch.onnx.export(
+            pipeline,
+            input,      
+            output_path,
+            input_names=["images"],
+            # input_names=["images", "num_keypoints"],
+            output_names=["keypoints", "matches", "mscores"],
+            opset_version=ONNX_OPSET_VERSION,
+            dynamic_axes=dynamic_axes,
+        )
+        output = Path(output_path)
+        onnx.checker.check_model(output)
+        onnx.save_model(SymbolicShapeInference.infer_shapes(onnx.load_model(output), auto_merge=True), output)  # type: ignore
+        typer.echo(f"Successfully exported model to {output}")
+        if fp16:
+            from onnxruntime.transformers.float16 import convert_float_to_float16
+
+            typer.echo(
+                "Converting to FP16. Warning: This FP16 model should NOT be used for TensorRT. TRT provides its own fp16 option."
+            )
+            onnx.save_model(convert_float_to_float16(onnx.load_model(output)), output.with_suffix(".fp16.onnx"))
+
+    if load_img:
+        m_kpts0, m_kpts1 = keypoints[0][matches[..., 1]].numpy(), keypoints[1][matches[..., 2]].numpy() 
+        save_path = 'test'
+        num_filtered_matches = len(matches)
+        if 1:  # Visualize matches.
+            # Visualize.
+            # print("> Visualizing matches...")
+            viz = visualize_matches(
+                img0,
+                img1,
+                m_kpts0,
+                m_kpts1,
+                np.eye(num_filtered_matches),
+                show_keypoints=True,
+                highlight_unmatched=True,
+                title=f"{num_filtered_matches} matches",
+                line_width=2,
+            )
+            plt.imsave(f"{save_path}2.jpg", viz)
+    # print(res)
 
 def export_onnx(
     xfeat_path=None,
@@ -138,12 +262,14 @@ def export_onnx(
 
 
 if __name__ == "__main__":
-    export_onnx(
-        xfeat_path="weights/xfeat.pt",
-        output_folder="onnx",
-        input_shape=(1, 3, 1280, 720),
-        ligherglue_n_layers=3,
-        dynamic=False,
-        dense=False,
-        top_k=2048,
-    )
+    build_pipeline()
+
+    # export_onnx(
+    #     xfeat_path="weights/xfeat.pt",
+    #     output_folder="onnx",
+    #     input_shape=(1, 3, 1280, 720),
+    #     ligherglue_n_layers=3,
+    #     dynamic=False,
+    #     dense=False,
+    #     top_k=2048,
+    # )

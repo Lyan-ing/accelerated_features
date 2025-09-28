@@ -22,7 +22,7 @@ class XFeat(nn.Module):
 
 	def __init__(self, weights = os.path.abspath(os.path.dirname(__file__)) + '/../weights/xfeat.pt', top_k = 4096, detection_threshold=0.05):
 		super().__init__()
-		self.dev = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+		self.dev = torch.device('cpu' if torch.cuda.is_available() else 'cpu')
 		self.net = XFeatModel().to(self.dev).eval()
 		self.top_k = top_k
 		self.detection_threshold = detection_threshold
@@ -71,7 +71,7 @@ class XFeat(nn.Module):
 
 		#Convert logits to heatmap and extract kpts
 		K1h = self.get_kpts_heatmap(K1)
-		mkpts = self.NMS(K1h, threshold=detection_threshold, kernel_size=5)
+		mkpts = self.NMS(K1h, threshold=detection_threshold, kernel_size=5, top_k=top_k)
 
 		#Compute reliability scores
 		_nearest = InterpolateSparse2d('nearest')
@@ -95,11 +95,14 @@ class XFeat(nn.Module):
 		#Correct kpt scale
 		mkpts = mkpts * torch.tensor([rw1,rh1], device=mkpts.device).view(1, 1, -1)
 
-		valid = scores > 0
+		# valid = scores > 0
+
+		return mkpts, scores, feats
+        
 		return [  
-				   {'keypoints': mkpts[b][valid[b]],
+				   {'keypoints': mkpts[b][valid[b]][None, ...],
 					'scores': scores[b][valid[b]],
-					'descriptors': feats[b][valid[b]]} for b in range(B) 
+					'descriptors': feats[b][valid[b]][None, ...]} for b in range(B) 
 			   ]
 
 	@torch.inference_mode()
@@ -246,11 +249,28 @@ class XFeat(nn.Module):
 		heatmap = heatmap.permute(0, 1, 3, 2, 4).reshape(B, 1, H*8, W*8)
 		return heatmap
 
-	def NMS(self, x, threshold = 0.05, kernel_size = 5):
+	def NMS(self, x, threshold = 0.05, kernel_size = 5, top_k = 1024):
 		B, _, H, W = x.shape
 		pad=kernel_size//2
 		local_max = nn.MaxPool2d(kernel_size=kernel_size, stride=1, padding=pad)(x)
 		pos = (x == local_max) & (x > threshold)
+
+		# 使用固定数量的关键点，避免动态形状
+		scores = x * pos.float()  # 只有局部极大值才有分数
+
+		# 展平并取前 max_keypoints 个关键点
+		scores_flat = scores.view(B, -1)
+		keypoints_flat = scores_flat.topk(k=top_k*2, dim=1)
+
+		# 将一维索引转换为二维坐标
+		indices = keypoints_flat.indices
+		coords_y = indices // W
+		coords_x = indices % W
+
+		# 组合成 (B, max_keypoints, 2) 的形状
+		keypoints = torch.stack([coords_x, coords_y], dim=-1)
+
+		return keypoints
 		pos_batched = [k.nonzero()[..., 1:].flip(-1) for k in pos]
 
 		pad_val = max([len(x) for x in pos_batched])
@@ -261,6 +281,15 @@ class XFeat(nn.Module):
 			pos[b, :len(pos_batched[b]), :] = pos_batched[b]
 
 		return pos
+	
+	# def NMS(self, x, threshold = 0.05, kernel_size = 5):
+	# 	local_max = nn.MaxPool2d(
+	# 		kernel_size=5,
+	# 		stride=1,
+	# 		padding=5//2,
+	# 	)(x)
+	# 	pos = (x == local_max)
+	# 	return pos.squeeze().nonzero().flip(-1).reshape(1, -1, 2)
 
 	@torch.inference_mode()
 	def batch_match(self, feats1, feats2, min_cossim = -1):
